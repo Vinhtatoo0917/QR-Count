@@ -259,6 +259,10 @@ body {
   background-color: transparent !important;
 }
 
+#qr-shaded-region {
+  display: none !important;
+}
+
 /* Nút thoát X to rõ ở góc */
 .btn-close-scanner {
   position: absolute;
@@ -670,6 +674,22 @@ body {
 }
 .btn-danger:hover {
   background-color: #fee2e2;
+}
+
+.btn-danger-solid {
+  background-color: var(--danger-color);
+  color: #ffffff;
+}
+.btn-danger-solid:hover {
+  background-color: var(--danger-hover);
+}
+
+.confirm-message {
+  font-size: 0.95rem;
+  color: var(--text-muted);
+  margin: 10px 0 20px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* BẢNG DỮ LIỆU */

@@ -281,6 +281,18 @@
     </div>
   </div>
 
+  <!-- MODAL XÁC NHẬN XÓA (HOẠT ĐỘNG ỔN ĐỊNH TRÊN MỌI TRÌNH DUYỆT & IOS PWA) -->
+  <div class="modal-overlay d-none" id="confirmModal">
+    <div class="modal-card">
+      <h3 id="confirmModalTitle">Xác nhận xóa</h3>
+      <p class="confirm-message" id="confirmModalMessage"></p>
+      <div class="modal-actions">
+        <button type="button" id="btnCancelConfirm" class="btn btn-outline">Hủy</button>
+        <button type="button" id="btnAcceptConfirm" class="btn btn-danger-solid">Xóa</button>
+      </div>
+    </div>
+  </div>
+
   <script src="script.js"></script>
 </body>
 

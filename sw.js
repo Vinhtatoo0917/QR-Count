@@ -1,4 +1,4 @@
-const CACHE_NAME = 'qr-counter-cache-v7';
+const CACHE_NAME = 'qr-counter-cache-v8';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -28,11 +28,25 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+// Network-first cho file ứng dụng để luôn nhận bản cập nhật mới nhất ngay khi có mạng,
+// tự động fallback về cache khi mất mạng (offline).
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
+
   event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      return cachedResponse || fetch(event.request);
-    })
+    fetch(event.request)
+      .then((networkResponse) => {
+        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+          const responseToCache = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => {
+            cache.put(event.request, responseToCache);
+          });
+        }
+        return networkResponse;
+      })
+      .catch(() => {
+        return caches.match(event.request);
+      })
   );
 });
 

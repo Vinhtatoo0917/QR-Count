@@ -10,11 +10,13 @@ const CAM_PERMISSION_GRANTED_KEY = 'qr_counter_cam_permission_granted';
 let qrRecords = {}; // Format: { "nội dung QR": số lượng }
 let html5QrCode = null;
 let isScanning = false;
+let isProcessingScan = false;
 let currentCameraFacing = 'environment'; // 'environment' (sau) hoặc 'user' (trước)
 
-// Quản lý modal sửa & danh sách đang hiển thị
+// Quản lý modal sửa, modal xác nhận & danh sách đang hiển thị
 let currentEditingKey = null;
 let currentDisplayKeys = [];
+let pendingConfirmAction = null;
 
 // --- KHỞI TẠO AUDIO CONTEXT ĐỂ MỞ KHÓA ÂM THANH TRÊN IOS/ANDROID ---
 let sharedAudioCtx = null;
@@ -242,7 +244,10 @@ function enforceVideoPlayback() {
     });
   }
 
-  updateDebugInfo();
+  const debugPanel = document.getElementById('debugPanel');
+  if (debugPanel && !debugPanel.classList.contains('d-none')) {
+    updateDebugInfo();
+  }
 }
 
 async function closeScannerFullscreen(pauseOnly = true) {
@@ -284,6 +289,7 @@ async function openScannerFullscreen() {
   }
 
   // 1. TỐI ƯU CỰC ĐỘ: Nếu camera đang ở trạng thái PAUSED -> resume ngay lập tức (0ms trễ, 0 popup hỏi quyền)
+  isProcessingScan = false;
   if (html5QrCode) {
     try {
       const state = html5QrCode.getState();
@@ -317,16 +323,29 @@ async function openScannerFullscreen() {
       html5QrCode = null;
     }
 
-    html5QrCode = new Html5Qrcode("reader");
+    // Chỉ giải mã QR_CODE và ưu tiên BarcodeDetector phần cứng của trình duyệt để nhận diện siêu nhanh & nhẹ CPU
+    const scannerOptions = {
+      useBarCodeDetectorIfSupported: true,
+      verbose: false
+    };
+    if (typeof Html5QrcodeSupportedFormats !== 'undefined') {
+      scannerOptions.formatsToSupport = [Html5QrcodeSupportedFormats.QR_CODE];
+    }
+    html5QrCode = new Html5Qrcode("reader", scannerOptions);
 
+    const hasNativeDetector = typeof window.BarcodeDetector === 'function';
     const config = {
-      fps: 30, // Tốc độ xử lý khung hình nhận diện QR cao và mượt mà
-      qrbox: { width: 260, height: 260 },
+      fps: hasNativeDetector ? 25 : 15, // 25 FPS khi có phần cứng, 15 FPS với ZXing để không nghẽn CPU điện thoại
+      qrbox: (viewfinderWidth, viewfinderHeight) => {
+        const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+        const boxSize = Math.max(200, Math.floor(minEdge * 0.72));
+        return { width: boxSize, height: boxSize };
+      },
       videoConstraints: {
         facingMode: currentCameraFacing,
-        width: { ideal: 1920, max: 2560 }, // Độ nét cao Full HD 1080p
-        height: { ideal: 1080, max: 1440 },
-        frameRate: { ideal: 60, min: 30 } // Yêu cầu 60 FPS siêu mượt
+        width: { ideal: 1280 }, // HD 720p sắc nét và xử lý khung hình nhanh gấp >2 lần 1080p
+        height: { ideal: 720 },
+        frameRate: { ideal: 30 }
       }
     };
 
@@ -454,15 +473,25 @@ async function switchCamera() {
 function isUrl(string) {
   if (!string || typeof string !== 'string') return false;
   const trimmed = string.trim();
-  // Kiểm tra tiền tố URL hoặc protocol thông dụng
-  if (/^(https?:\/\/|ftp:\/\/|file:\/\/|www\.)/i.test(trimmed)) {
+  if (!trimmed) return false;
+
+  // 1. Bắt bất kỳ chuỗi nào chứa protocol web/link phổ biến (kể cả nằm trong câu dài)
+  if (/(?:https?:\/\/|ftp:\/\/|file:\/\/|mailto:|tel:|www\.)/i.test(trimmed)) {
     return true;
   }
-  // Kiểm tra domain thông dụng có đuôi tên miền (e.g. example.com, bit.ly/abc)
-  if (/^([a-z0-9]+(-[a-z0-9]+)*\.)+[a-z]{2,}(\/.*)?$/i.test(trimmed)) {
+
+  // 2. Bắt domain trần không có http:// (vd: bit.ly/abc, shopee.vn/sp, zalo.me/123, google.com?a=1)
+  // Chỉ khớp đuôi tên miền phổ biến để tránh chặn nhầm mã sản phẩm như "SP.01" hay "ABC.XL"
+  const commonTlds = 'com|vn|net|org|io|co|me|ly|be|gl|gg|tv|info|biz|edu|gov|app|dev|xyz|site|online|store|shop|page|link|click|to|cc|uk|us|jp|kr|cn|de|fr|asia|pro|tech|cloud';
+  const bareDomainRegex = new RegExp(
+    `^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+(?:${commonTlds})(?:\\.[a-z]{2})?(?:[/?#].*)?$`,
+    'i'
+  );
+  if (bareDomainRegex.test(trimmed)) {
     return true;
   }
-  // Thử parse bằng URL API
+
+  // 3. Dự phòng kiểm tra bằng URL API
   try {
     const url = new URL(trimmed);
     return url.protocol === 'http:' || url.protocol === 'https:' || url.protocol === 'ftp:';
@@ -473,10 +502,18 @@ function isUrl(string) {
 
 // --- XỬ LÝ KHI QUÉT THÀNH CÔNG ---
 async function handleScanSuccess(decodedText) {
+  // Khóa đồng bộ để tránh cộng dồn 2-3 lần trong 1 lần quét ở FPS cao
+  if (isProcessingScan) return;
+  isProcessingScan = true;
+
   // Lập tức dừng và tắt camera toàn màn hình
   await closeScannerFullscreen();
 
   const qrKey = String(decodedText).trim();
+  if (!qrKey) {
+    isProcessingScan = false;
+    return;
+  }
 
   // Kiểm tra nếu dữ liệu quét được là đường dẫn (URL / https://) thì tự động thông báo đỏ và loại bỏ
   if (isUrl(qrKey)) {
@@ -669,13 +706,39 @@ function escapeHtml(str) {
     .replace(/'/g, '&#039;');
 }
 
+// --- MODAL XÁC NHẬN XÓA TÙY CHỈNH (KHÔNG BỊ CHẶN TRÊN IOS PWA / WEBVIEW) ---
+const confirmModal = document.getElementById('confirmModal');
+const confirmModalTitle = document.getElementById('confirmModalTitle');
+const confirmModalMessage = document.getElementById('confirmModalMessage');
+const btnAcceptConfirm = document.getElementById('btnAcceptConfirm');
+
+function openConfirmModal({ title, message, confirmText = 'Xóa', onConfirm }) {
+  confirmModalTitle.textContent = title;
+  confirmModalMessage.textContent = message;
+  btnAcceptConfirm.textContent = confirmText;
+  pendingConfirmAction = onConfirm;
+  confirmModal.classList.remove('d-none');
+  btnAcceptConfirm.focus();
+}
+
+function closeConfirmModal() {
+  pendingConfirmAction = null;
+  confirmModal.classList.add('d-none');
+}
+
 // --- THAO TÁC XÓA & SỬA ---
 window.deleteRecord = function (key) {
-  if (confirm(`Bạn có chắc muốn xóa mã sau khỏi danh sách?\n\n"${key}"`)) {
-    delete qrRecords[key];
-    saveData();
-    renderTable();
-  }
+  if (!Object.prototype.hasOwnProperty.call(qrRecords, key)) return;
+  openConfirmModal({
+    title: 'Xóa mã khỏi danh sách?',
+    message: `Bạn có chắc muốn xóa mã sau khỏi danh sách?\n\n"${key}"`,
+    confirmText: 'Xóa',
+    onConfirm: () => {
+      delete qrRecords[key];
+      saveData();
+      renderTable();
+    }
+  });
 };
 
 function clearAllRecords() {
@@ -684,15 +747,19 @@ function clearAllRecords() {
     alert('Danh sách hiện tại đang trống.');
     return;
   }
-  const answer = confirm(`CẢNH BÁO: Bạn có chắc chắn muốn xóa TOÀN BỘ ${total} loại mã QR đã quét không?\nThao tác này không thể hoàn tác!`);
-  if (answer) {
-    qrRecords = {};
-    saveData();
-    renderTable();
-    document.getElementById('recentScanCode').textContent = '-';
-    document.getElementById('recentScanBadge').textContent = '';
-    document.getElementById('recentScanBadge').className = 'recent-badge';
-  }
+  openConfirmModal({
+    title: 'Xóa toàn bộ danh sách?',
+    message: `CẢNH BÁO: Bạn có chắc chắn muốn xóa TOÀN BỘ ${total} loại mã QR đã quét không?\nThao tác này không thể hoàn tác!`,
+    confirmText: 'Xóa tất cả',
+    onConfirm: () => {
+      qrRecords = {};
+      saveData();
+      renderTable();
+      document.getElementById('recentScanCode').textContent = '-';
+      document.getElementById('recentScanBadge').textContent = '';
+      document.getElementById('recentScanBadge').className = 'recent-badge';
+    }
+  });
 }
 
 // --- MODAL SỬA MÃ & SỐ LƯỢNG THỦ CÔNG ---
@@ -1151,6 +1218,17 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  // Modal Xác nhận Xóa
+  document.getElementById('btnCancelConfirm').addEventListener('click', closeConfirmModal);
+  btnAcceptConfirm.addEventListener('click', () => {
+    const action = pendingConfirmAction;
+    closeConfirmModal();
+    if (typeof action === 'function') action();
+  });
+  confirmModal.addEventListener('click', (e) => {
+    if (e.target === confirmModal) closeConfirmModal();
+  });
+
   // Modal Sửa
   document.getElementById('btnCancelEdit').addEventListener('click', closeEditModal);
   document.getElementById('btnSaveEdit').addEventListener('click', saveEditModal);
@@ -1164,8 +1242,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.target === editModal) closeEditModal();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !editModal.classList.contains('d-none')) {
-      closeEditModal();
+    if (e.key === 'Escape') {
+      if (!confirmModal.classList.contains('d-none')) closeConfirmModal();
+      if (!editModal.classList.contains('d-none')) closeEditModal();
     }
   });
 
