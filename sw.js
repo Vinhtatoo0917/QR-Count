@@ -1,4 +1,4 @@
-const CACHE_NAME = 'qr-counter-cache-v8';
+const CACHE_NAME = 'qr-counter-cache-v9';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

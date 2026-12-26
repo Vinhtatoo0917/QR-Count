@@ -4,6 +4,8 @@
  */
 
 // --- KHỞI TẠO BIẾN TRẠNG THÁI ---
+const APP_VERSION = 'v1.9';
+const APP_UPDATED_AT = '26/12/2026 11:24';
 const STORAGE_KEY = 'qr_counter_data_v1';
 const PREFERRED_CAM_KEY = 'qr_counter_preferred_camera_id';
 const CAM_PERMISSION_GRANTED_KEY = 'qr_counter_cam_permission_granted';
@@ -1142,6 +1144,12 @@ function handleImportJSON(event) {
 
 // --- GÁN SỰ KIỆN KHI TRANG TẢI XONG ---
 document.addEventListener('DOMContentLoaded', () => {
+  // Hiển thị thông tin phiên bản cập nhật
+  const versionBadge = document.getElementById('appVersionBadge');
+  const versionInfo = document.getElementById('appVersionInfo');
+  if (versionBadge) versionBadge.textContent = APP_VERSION;
+  if (versionInfo) versionInfo.textContent = `Phiên bản ${APP_VERSION} • Cập nhật: ${APP_UPDATED_AT}`;
+
   loadData();
 
   // Bấm icon QR để mở Camera Full Màn Hình & Kích hoạt âm thanh
@@ -1286,9 +1294,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Đăng ký Service Worker cho Progressive Web App (PWA)
+  // Đăng ký Service Worker cho Progressive Web App (PWA) & tự động tải lại khi có bản mới
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(err => {
+    let swRefreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!swRefreshing) {
+        swRefreshing = true;
+        window.location.reload();
+      }
+    });
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.update().catch(() => {});
+    }).catch(err => {
       console.warn('SW registration failed:', err);
     });
   }
