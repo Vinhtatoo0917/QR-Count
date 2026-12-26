@@ -16,8 +16,8 @@
   <meta name="apple-mobile-web-app-title" content="QR Count">
   <link rel="apple-touch-icon" href="icon.svg">
 
-  <!-- Thư viện quét mã QR siêu nhẹ -->
-  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <!-- Thư viện quét mã QR siêu nhanh bằng C++ WebAssembly (ZXing-WASM) -->
+  <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@2/dist/iife/reader/index.js"></script>
   <!-- Thư viện xử lý xuất/nhập Excel (.xlsx) -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 </head>
@@ -37,7 +37,7 @@
           <path d="M7 17h.01M17 17h.01"></path>
         </svg>
         <h1>QR Counter</h1>
-        <span class="version-badge" id="appVersionBadge">v1.9</span>
+        <span class="version-badge" id="appVersionBadge">v2.0</span>
       </div>
       <p class="subtitle">Quét mã QR và tự động thống kê số lượng</p>
     </header>
@@ -172,7 +172,7 @@
     <!-- Footer -->
     <footer class="app-footer">
       <p>Dữ liệu lưu trữ an toàn trong LocalStorage trình duyệt • Tương thích mọi thiết bị</p>
-      <p class="app-version-info" id="appVersionInfo">Phiên bản v1.9 • Cập nhật: 26/12/2026</p>
+      <p class="app-version-info" id="appVersionInfo">Phiên bản v2.0 • Cập nhật: 26/12/2026</p>
     </footer>
   </div>
 
@@ -203,7 +203,9 @@
 
     <!-- Khung camera toàn màn hình -->
     <div class="fullscreen-camera-body">
-      <div id="reader"></div>
+      <div id="reader">
+        <video id="cameraVideo" autoplay muted playsinline webkit-playsinline></video>
+      </div>
 
       <!-- Hướng dẫn ngắm mã -->
       <div class="scanner-aim-guide">

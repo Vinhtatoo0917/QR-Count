@@ -4,16 +4,43 @@
  */
 
 // --- KHỞI TẠO BIẾN TRẠNG THÁI ---
-const APP_VERSION = 'v1.9';
-const APP_UPDATED_AT = '26/12/2026 11:24';
+const APP_VERSION = 'v2.0';
+const APP_UPDATED_AT = '26/12/2026 14:02';
 const STORAGE_KEY = 'qr_counter_data_v1';
 const PREFERRED_CAM_KEY = 'qr_counter_preferred_camera_id';
 const CAM_PERMISSION_GRANTED_KEY = 'qr_counter_cam_permission_granted';
 let qrRecords = {}; // Format: { "nội dung QR": số lượng }
-let html5QrCode = null;
 let isScanning = false;
 let isProcessingScan = false;
 let currentCameraFacing = 'environment'; // 'environment' (sau) hoặc 'user' (trước)
+
+// Quản lý bộ quét ZXing-WASM (C++ WebAssembly) siêu nhanh
+let activeMediaStream = null;
+let scanRafId = null;
+let scanCanvas = null;
+let scanCtx = null;
+let scanFrameCount = 0;
+let lastDecodeMs = 0;
+let wasmPreloaded = false;
+const ZXING_READER_OPTIONS = {
+  formats: ['QRCode'],
+  tryHarder: true,
+  tryRotate: true,
+  tryInvert: true,
+  maxNumberOfSymbols: 1
+};
+
+function preloadZXingWasm() {
+  if (wasmPreloaded || typeof ZXingWASM === 'undefined') return;
+  wasmPreloaded = true;
+  try {
+    if (typeof ZXingWASM.prepareZXingModule === 'function') {
+      ZXingWASM.prepareZXingModule({ fireImmediately: true });
+    }
+  } catch (e) {
+    console.warn('Preload ZXingWASM:', e);
+  }
+}
 
 // Quản lý modal sửa, modal xác nhận & danh sách đang hiển thị
 let currentEditingKey = null;
@@ -176,8 +203,7 @@ function hideCamAlert() {
   }
 }
 
-// Biến lưu giữ video stream đang chạy liên tục để không bao giờ bị hỏi lại quyền
-let activeMediaStream = null;
+// Biến interval debug
 let debugInterval = null;
 
 // --- HÀM CẬP NHẬT CHẨN ĐOÁN CAMERA (DIAGNOSTIC / DEBUG) ---
@@ -191,7 +217,7 @@ function updateDebugInfo(extraError = null) {
 
   let streamInfo = 'Không có stream';
   let trackInfo = 'Không có track';
-  let videoEl = document.querySelector('#reader video');
+  const videoEl = document.getElementById('cameraVideo');
 
   if (videoEl && videoEl.srcObject) {
     const stream = videoEl.srcObject;
@@ -213,6 +239,9 @@ function updateDebugInfo(extraError = null) {
   }
 
   contentEl.textContent =
+    `⚡ ENGINE QUÉT:\n` +
+    `- ZXing-WASM (C++ WebAssembly): ${typeof ZXingWASM !== 'undefined' ? 'Sẵn sàng' : 'Chưa tải'}\n` +
+    `- Thời gian giải mã khung hình gần nhất: ${lastDecodeMs.toFixed(1)} ms\n\n` +
     `📱 MÔI TRƯỜNG:\n` +
     `- PWA Standalone: ${isStandalone}\n` +
     `- iOS Device: ${isIOS}\n` +
@@ -227,10 +256,9 @@ function updateDebugInfo(extraError = null) {
 
 // Hàm đảm bảo thẻ video luôn có đủ playsinline, muted, autoplay và được play()
 function enforceVideoPlayback() {
-  const video = document.querySelector('#reader video');
+  const video = document.getElementById('cameraVideo');
   if (!video) return;
 
-  // Bắt buộc các thuộc tính iOS WebKit yêu cầu
   video.setAttribute('playsinline', 'true');
   video.setAttribute('webkit-playsinline', 'true');
   video.setAttribute('muted', 'true');
@@ -238,8 +266,7 @@ function enforceVideoPlayback() {
   video.muted = true;
   video.playsInline = true;
 
-  // Đảm bảo video đang chạy, nếu bị paused thì play lại
-  if (video.paused && video.srcObject) {
+  if (isScanning && video.paused && video.srcObject) {
     video.play().catch(e => {
       console.warn('Lỗi khi ép video.play():', e);
       updateDebugInfo('Lỗi video.play(): ' + (e.message || e));
@@ -252,26 +279,137 @@ function enforceVideoPlayback() {
   }
 }
 
+function stopMediaStream() {
+  if (activeMediaStream) {
+    activeMediaStream.getTracks().forEach(track => {
+      try {
+        track.stop();
+      } catch (_) { }
+    });
+    activeMediaStream = null;
+  }
+  const video = document.getElementById('cameraVideo');
+  if (video) {
+    video.srcObject = null;
+  }
+}
+
+function hasLiveVideoStream() {
+  if (!activeMediaStream || !activeMediaStream.active) return false;
+  const tracks = activeMediaStream.getVideoTracks();
+  return tracks.length > 0 && tracks[0].readyState === 'live';
+}
+
+// Vòng lặp nhận diện QR siêu tốc bằng ZXing-WASM (không chồng chéo khung hình)
+function startScanLoop() {
+  if (scanRafId) {
+    cancelAnimationFrame(scanRafId);
+    scanRafId = null;
+  }
+
+  if (!scanCanvas) {
+    scanCanvas = document.createElement('canvas');
+    scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+  }
+
+  const video = document.getElementById('cameraVideo');
+  let lastAttemptAt = 0;
+  let isDecodingFrame = false;
+
+  const tick = (now) => {
+    if (!isScanning || isProcessingScan) {
+      scanRafId = null;
+      return;
+    }
+
+    scanRafId = requestAnimationFrame(tick);
+
+    // Tối đa ~25 lần giải mã/giây và không bao giờ chạy chồng 2 lần giải mã cùng lúc
+    if (isDecodingFrame || now - lastAttemptAt < 40) return;
+    if (!video || video.readyState < video.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) return;
+    if (typeof ZXingWASM === 'undefined') return;
+
+    isDecodingFrame = true;
+    lastAttemptAt = now;
+    scanFrameCount++;
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+
+    // 3/4 khung hình quét vùng trung tâm (tốc độ cực nhanh), 1/4 khung hình quét toàn khung (bắt mã lệch tâm)
+    const scanFullFrame = (scanFrameCount % 4 === 0);
+    let sx = 0, sy = 0, sw = vw, sh = vh;
+    let dw, dh;
+    const maxDim = 640;
+
+    if (scanFullFrame) {
+      const scale = Math.min(1, maxDim / Math.max(vw, vh));
+      dw = Math.max(1, Math.round(vw * scale));
+      dh = Math.max(1, Math.round(vh * scale));
+    } else {
+      const cropSize = Math.floor(Math.min(vw, vh) * 0.78);
+      sx = Math.floor((vw - cropSize) / 2);
+      sy = Math.floor((vh - cropSize) / 2);
+      sw = cropSize;
+      sh = cropSize;
+      const targetSize = Math.min(maxDim, cropSize);
+      dw = targetSize;
+      dh = targetSize;
+    }
+
+    if (scanCanvas.width !== dw || scanCanvas.height !== dh) {
+      scanCanvas.width = dw;
+      scanCanvas.height = dh;
+    }
+
+    scanCtx.drawImage(video, sx, sy, sw, sh, 0, 0, dw, dh);
+    const imageData = scanCtx.getImageData(0, 0, dw, dh);
+    const t0 = performance.now();
+
+    ZXingWASM.readBarcodes(imageData, ZXING_READER_OPTIONS)
+      .then((results) => {
+        lastDecodeMs = performance.now() - t0;
+        if (!isScanning || isProcessingScan) return;
+        if (results && results.length > 0 && results[0].text) {
+          handleScanSuccess(results[0].text);
+        }
+      })
+      .catch((err) => {
+        console.warn('ZXingWASM decode error:', err);
+      })
+      .finally(() => {
+        isDecodingFrame = false;
+      });
+  };
+
+  scanRafId = requestAnimationFrame(tick);
+}
+
 async function closeScannerFullscreen(pauseOnly = true) {
+  isScanning = false;
+
+  if (scanRafId) {
+    cancelAnimationFrame(scanRafId);
+    scanRafId = null;
+  }
+
   if (debugInterval) {
     clearInterval(debugInterval);
     debugInterval = null;
   }
 
-  if (html5QrCode) {
-    try {
-      const state = html5QrCode.getState();
-      if (state === 2) { // 2 = SCANNING
-        await html5QrCode.pause(true); // Giữ nguyên luồng camera để tuyệt đối không hỏi lại quyền
-      }
-    } catch (e) {
-      console.warn('Lỗi khi pause camera:', e);
+  const video = document.getElementById('cameraVideo');
+  if (pauseOnly) {
+    // Giữ nguyên luồng camera để mở lại 0ms và không bao giờ hỏi lại quyền trên iOS Safari
+    if (video && !video.paused) {
+      try {
+        video.pause();
+      } catch (_) { }
     }
+  } else {
+    stopMediaStream();
   }
 
-  // Khi đóng bằng nút X hay chuyển tab: chỉ pause, tuyệt đối KHÔNG destroy stream
-  // Việc giữ stream / instance giúp trình duyệt không bao giờ phải cấp lại quyền media
-  isScanning = false;
   document.getElementById('cameraFullscreenModal').classList.add('d-none');
   hideCamAlert();
 }
@@ -279,163 +417,122 @@ async function closeScannerFullscreen(pauseOnly = true) {
 async function openScannerFullscreen() {
   closeResultModal();
   hideCamAlert();
+  preloadZXingWasm();
 
   const modal = document.getElementById('cameraFullscreenModal');
   modal.classList.remove('d-none');
 
-  // Khởi động debug polling
   if (!debugInterval) {
     debugInterval = setInterval(() => {
       enforceVideoPlayback();
     }, 1000);
   }
 
-  // 1. TỐI ƯU CỰC ĐỘ: Nếu camera đang ở trạng thái PAUSED -> resume ngay lập tức (0ms trễ, 0 popup hỏi quyền)
   isProcessingScan = false;
-  if (html5QrCode) {
+  const video = document.getElementById('cameraVideo');
+
+  // 1. TỐI ƯU CỰC ĐỘ: Nếu luồng camera vẫn đang sống -> bật lại 0ms, 0 popup hỏi quyền
+  if (hasLiveVideoStream() && video) {
     try {
-      const state = html5QrCode.getState();
-      if (state === 3) { // 3 = PAUSED
-        html5QrCode.resume();
-        isScanning = true;
-        setTimeout(enforceVideoPlayback, 100);
-        return;
+      if (video.srcObject !== activeMediaStream) {
+        video.srcObject = activeMediaStream;
       }
+      isScanning = true;
+      await video.play();
+      startScanLoop();
+      setTimeout(enforceVideoPlayback, 100);
+      return;
     } catch (e) {
-      console.warn('Không thể resume, thử khôi phục:', e);
+      console.warn('Không thể resume stream cũ, khởi tạo lại:', e);
+      stopMediaStream();
     }
   }
 
   try {
-    if (typeof Html5Qrcode === 'undefined') {
-      throw new Error('Thư viện quét mã chưa được tải. Hãy kiểm tra kết nối mạng.');
+    if (typeof ZXingWASM === 'undefined') {
+      throw new Error('Thư viện quét mã ZXing-WASM chưa được tải. Hãy kiểm tra kết nối mạng.');
     }
 
-    // Dọn dẹp phiên quét cũ nếu đã bị stop trước đó
-    if (html5QrCode) {
-      try {
-        const state = html5QrCode.getState();
-        if (state === 2 || state === 3) {
-          await html5QrCode.stop();
-        }
-        await html5QrCode.clear();
-      } catch (e) {
-        console.warn('Dọn dẹp phiên cũ:', e);
-      }
-      html5QrCode = null;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Trình duyệt không hỗ trợ truy cập Camera (cần mở qua HTTPS).');
     }
 
-    // Chỉ giải mã QR_CODE và ưu tiên BarcodeDetector phần cứng của trình duyệt để nhận diện siêu nhanh & nhẹ CPU
-    const scannerOptions = {
-      useBarCodeDetectorIfSupported: true,
-      verbose: false
-    };
-    if (typeof Html5QrcodeSupportedFormats !== 'undefined') {
-      scannerOptions.formatsToSupport = [Html5QrcodeSupportedFormats.QR_CODE];
-    }
-    html5QrCode = new Html5Qrcode("reader", scannerOptions);
+    stopMediaStream();
 
-    const hasNativeDetector = typeof window.BarcodeDetector === 'function';
-    const config = {
-      fps: hasNativeDetector ? 25 : 15, // 25 FPS khi có phần cứng, 15 FPS với ZXing để không nghẽn CPU điện thoại
-      qrbox: (viewfinderWidth, viewfinderHeight) => {
-        const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
-        const boxSize = Math.max(200, Math.floor(minEdge * 0.72));
-        return { width: boxSize, height: boxSize };
-      },
-      videoConstraints: {
-        facingMode: currentCameraFacing,
-        width: { ideal: 1280 }, // HD 720p sắc nét và xử lý khung hình nhanh gấp >2 lần 1080p
-        height: { ideal: 720 },
-        frameRate: { ideal: 30 }
-      }
-    };
-
-    let started = false;
-
-    // 2. TỐI ƯU GHI NHỚ CAMERA PHẦN CỨNG ĐÃ TỪNG ĐƯỢC CẤP QUYỀN
+    let stream = null;
     const savedCameraId = localStorage.getItem(PREFERRED_CAM_KEY);
-    if (savedCameraId) {
+
+    // 2. Thử mở camera phần cứng đã lưu trước đó (nếu đúng hướng camera sau)
+    if (savedCameraId && currentCameraFacing === 'environment') {
       try {
-        await html5QrCode.start(
-          savedCameraId,
-          config,
-          (decodedText) => handleScanSuccess(decodedText),
-          () => { }
-        );
-        started = true;
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            deviceId: { exact: savedCameraId },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30 }
+          }
+        });
       } catch (savedErr) {
-        console.warn('Không mở được camera đã lưu trước đó, chuyển sang dò camera:', savedErr);
+        console.warn('Không mở được camera đã lưu, chuyển sang facingMode:', savedErr);
         localStorage.removeItem(PREFERRED_CAM_KEY);
       }
     }
 
-    // 3. Nếu chưa lưu hoặc camera lưu không hợp lệ, khởi động theo facingMode
-    if (!started) {
+    // 3. Mở theo facingMode (HD 720p sắc nét và tối ưu hiệu năng)
+    if (!stream) {
       try {
-        await html5QrCode.start(
-          { facingMode: currentCameraFacing },
-          config,
-          (decodedText) => handleScanSuccess(decodedText),
-          () => { }
-        );
-        started = true;
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: currentCameraFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30 }
+          }
+        });
       } catch (facingErr) {
-        console.warn('Thử dò camera theo ID phần cứng:', facingErr);
-      }
-    }
-
-    // 4. Fallback dò danh sách camera phần cứng và ghi nhớ ID để lần sau mở thẳng
-    if (!started) {
-      const devices = await Html5Qrcode.getCameras();
-      if (devices && devices.length > 0) {
-        let selectedCam = devices[0].id;
-        const backCam = devices.find(d =>
-          d.label.toLowerCase().includes('back') ||
-          d.label.toLowerCase().includes('sau') ||
-          d.label.toLowerCase().includes('environment') ||
-          d.label.toLowerCase().includes('rear')
-        );
-        if (backCam) {
-          selectedCam = backCam.id;
-        }
-
-        await html5QrCode.start(
-          selectedCam,
-          config,
-          (decodedText) => handleScanSuccess(decodedText),
-          () => { }
-        );
-
-        // Lưu camera này vào localStorage để sau này không bị quét hay dò lại
-        localStorage.setItem(PREFERRED_CAM_KEY, selectedCam);
-        started = true;
-      } else {
-        throw new Error('Không tìm thấy thiết bị camera nào trên máy.');
-      }
-    }
-
-    // Áp dụng lấy nét liên tục (continuous autofocus) nếu thiết bị hỗ trợ
-    try {
-      if (html5QrCode && typeof html5QrCode.applyVideoConstraints === 'function') {
-        await html5QrCode.applyVideoConstraints({
-          focusMode: 'continuous',
-          advanced: [{ focusMode: 'continuous' }]
+        console.warn('Fallback sang cấu hình camera cơ bản:', facingErr);
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: true
         });
       }
-    } catch (focusErr) {
-      console.warn('Thiết bị không hỗ trợ focusMode tùy chỉnh:', focusErr);
     }
 
-    // Đánh dấu quyền đã được cho phép thành công vào localStorage
+    activeMediaStream = stream;
+
+    // Lưu ID camera sau & bật lấy nét liên tục (continuous autofocus) nếu thiết bị hỗ trợ
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      try {
+        const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
+        if (settings.deviceId && currentCameraFacing === 'environment') {
+          localStorage.setItem(PREFERRED_CAM_KEY, settings.deviceId);
+        }
+        const capabilities = videoTrack.getCapabilities ? videoTrack.getCapabilities() : {};
+        if (capabilities.focusMode && capabilities.focusMode.includes('continuous')) {
+          await videoTrack.applyConstraints({
+            advanced: [{ focusMode: 'continuous' }]
+          });
+        }
+      } catch (focusErr) {
+        console.warn('Thiết bị không hỗ trợ focusMode tùy chỉnh:', focusErr);
+      }
+    }
+
+    video.srcObject = stream;
+    video.muted = true;
+    video.playsInline = true;
+    await video.play();
+
     localStorage.setItem(CAM_PERMISSION_GRANTED_KEY, 'true');
     isScanning = true;
+    startScanLoop();
 
-    // Giám sát và ép hiển thị video trên iOS WebKit/PWA ngay sau khi start
     setTimeout(enforceVideoPlayback, 100);
     setTimeout(enforceVideoPlayback, 400);
-    setTimeout(enforceVideoPlayback, 1000);
-
   } catch (err) {
     console.error('Lỗi khi mở camera:', err);
     isScanning = false;
@@ -456,17 +553,10 @@ async function openScannerFullscreen() {
 
 async function switchCamera() {
   currentCameraFacing = currentCameraFacing === 'environment' ? 'user' : 'environment';
-  localStorage.removeItem(PREFERRED_CAM_KEY); // Xóa camera cũ để dò camera góc mới
-  if (isScanning || (html5QrCode && html5QrCode.getState() === 3)) {
-    if (html5QrCode) {
-      try {
-        await html5QrCode.stop();
-        await html5QrCode.clear();
-      } catch (e) {
-        console.warn(e);
-      }
-      html5QrCode = null;
-    }
+  localStorage.removeItem(PREFERRED_CAM_KEY);
+  const wasActive = isScanning || hasLiveVideoStream();
+  stopMediaStream();
+  if (wasActive) {
     await openScannerFullscreen();
   }
 }
@@ -1150,6 +1240,8 @@ document.addEventListener('DOMContentLoaded', () => {
   if (versionBadge) versionBadge.textContent = APP_VERSION;
   if (versionInfo) versionInfo.textContent = `Phiên bản ${APP_VERSION} • Cập nhật: ${APP_UPDATED_AT}`;
 
+  // Tải sẵn engine ZXing-WASM ngay khi mở trang để bấm quét là nhận diện tức thì
+  preloadZXingWasm();
   loadData();
 
   // Bấm icon QR để mở Camera Full Màn Hình & Kích hoạt âm thanh
@@ -1162,9 +1254,9 @@ document.addEventListener('DOMContentLoaded', () => {
   document.body.addEventListener('touchstart', unlockAudioOnMobile, { once: true });
   document.body.addEventListener('click', unlockAudioOnMobile, { once: true });
 
-  // Nút X đóng camera (tắt hẳn camera khi bấm dấu X)
+  // Nút X đóng camera (chỉ tạm dừng stream để lần sau mở lại 0ms không hỏi quyền trên iOS)
   document.getElementById('btnCloseScanner').addEventListener('click', () => {
-    closeScannerFullscreen(false);
+    closeScannerFullscreen(true);
   });
 
   // Nút đổi camera trước/sau
