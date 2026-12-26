@@ -751,13 +751,16 @@ body {
 .btn-icon {
   background: none;
   border: none;
+  width: 34px;
+  height: 34px;
   padding: 6px;
-  border-radius: 4px;
+  border-radius: 6px;
   cursor: pointer;
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 .btn-icon:hover {
   background-color: #e2e8f0;
@@ -817,6 +820,14 @@ body {
 
 .modal-body {
   margin-bottom: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.modal-body .form-group {
+  display: flex;
+  flex-direction: column;
 }
 
 .modal-body label {
@@ -826,16 +837,24 @@ body {
   margin-bottom: 6px;
 }
 
-.modal-body input {
+.modal-body input,
+.modal-body textarea {
   width: 100%;
   padding: 8px 12px;
   font-size: 1rem;
+  font-family: inherit;
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
   outline: none;
 }
-.modal-body input:focus {
+.modal-body textarea {
+  resize: vertical;
+  min-height: 60px;
+}
+.modal-body input:focus,
+.modal-body textarea:focus {
   border-color: var(--primary-color);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
 }
 
 .modal-actions {

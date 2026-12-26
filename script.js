@@ -12,8 +12,9 @@ let html5QrCode = null;
 let isScanning = false;
 let currentCameraFacing = 'environment'; // 'environment' (sau) hoặc 'user' (trước)
 
-// Quản lý modal sửa số lượng
+// Quản lý modal sửa & danh sách đang hiển thị
 let currentEditingKey = null;
+let currentDisplayKeys = [];
 
 // --- KHỞI TẠO AUDIO CONTEXT ĐỂ MỞ KHÓA ÂM THANH TRÊN IOS/ANDROID ---
 let sharedAudioCtx = null;
@@ -616,6 +617,7 @@ function renderTable() {
   totalScansEl.textContent = totalScans.toLocaleString();
 
   const displayKeys = allKeys.filter(k => k.toLowerCase().includes(filterText));
+  currentDisplayKeys = displayKeys;
 
   if (allKeys.length === 0 || displayKeys.length === 0) {
     emptyState.classList.remove('d-none');
@@ -637,16 +639,16 @@ function renderTable() {
         <td class="col-qty"><span class="qty-badge">${qty}</span></td>
         <td class="col-action">
           <div class="table-actions">
-            <button class="btn-icon" onclick="openEditModal(${JSON.stringify(key)})" title="Sửa số lượng">
+            <button type="button" class="btn-icon" data-action="edit" data-index="${index}" title="Sửa mã / số lượng">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M12 20h9"></path>
                 <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
               </svg>
             </button>
-            <button class="btn-icon danger" onclick="deleteRecord(${JSON.stringify(key)})" title="Xóa dòng này">
+            <button type="button" class="btn-icon danger" data-action="delete" data-index="${index}" title="Xóa dòng này">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                <line x1="18" y1="6" x2="6" y2="18"></line>
-                <line x1="6" y1="6" x2="18" y2="18"></line>
+                <polyline points="3 6 5 6 21 6"></polyline>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
               </svg>
             </button>
           </div>
@@ -693,17 +695,19 @@ function clearAllRecords() {
   }
 }
 
-// --- MODAL SỬA SỐ LƯỢNG THỦ CÔNG ---
+// --- MODAL SỬA MÃ & SỐ LƯỢNG THỦ CÔNG ---
 const editModal = document.getElementById('editModal');
-const editItemCode = document.getElementById('editItemCode');
+const editCodeInput = document.getElementById('editCodeInput');
 const editQtyInput = document.getElementById('editQtyInput');
 
 window.openEditModal = function (key) {
+  if (!Object.prototype.hasOwnProperty.call(qrRecords, key)) return;
   currentEditingKey = key;
-  editItemCode.textContent = key;
+  editCodeInput.value = key;
   editQtyInput.value = qrRecords[key] || 1;
   editModal.classList.remove('d-none');
   editQtyInput.focus();
+  editQtyInput.select();
 };
 
 function closeEditModal() {
@@ -713,12 +717,44 @@ function closeEditModal() {
 
 function saveEditModal() {
   if (currentEditingKey === null) return;
+
+  const newKey = editCodeInput.value.trim();
+  if (!newKey) {
+    alert('Mã sản phẩm / Tên sản phẩm không được để trống.');
+    editCodeInput.focus();
+    return;
+  }
+
   const newQty = parseInt(editQtyInput.value, 10);
   if (isNaN(newQty) || newQty < 1) {
     alert('Số lượng phải là số nguyên dương lớn hơn hoặc bằng 1.');
+    editQtyInput.focus();
     return;
   }
-  qrRecords[currentEditingKey] = newQty;
+
+  if (newKey === currentEditingKey) {
+    qrRecords[currentEditingKey] = newQty;
+  } else if (Object.prototype.hasOwnProperty.call(qrRecords, newKey)) {
+    const existingQty = qrRecords[newKey];
+    const shouldMerge = confirm(
+      `Mã "${newKey}" đã tồn tại trong danh sách (số lượng hiện tại: ${existingQty}).\n\nBạn có muốn GỘP cộng dồn thành ${existingQty + newQty} không?`
+    );
+    if (!shouldMerge) return;
+    qrRecords[newKey] = existingQty + newQty;
+    delete qrRecords[currentEditingKey];
+  } else {
+    // Giữ nguyên vị trí dòng trong danh sách khi đổi tên mã
+    const updatedRecords = {};
+    for (const [k, v] of Object.entries(qrRecords)) {
+      if (k === currentEditingKey) {
+        updatedRecords[newKey] = newQty;
+      } else {
+        updatedRecords[k] = v;
+      }
+    }
+    qrRecords = updatedRecords;
+  }
+
   saveData();
   renderTable();
   closeEditModal();
@@ -1100,11 +1136,37 @@ document.addEventListener('DOMContentLoaded', () => {
   // Xóa tất cả
   document.getElementById('btnClearAll').addEventListener('click', clearAllRecords);
 
+  // Thao tác Sửa & Xóa trực tiếp trên từng dòng của bảng (Event Delegation)
+  document.getElementById('qrTableBody').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    const idx = parseInt(btn.dataset.index, 10);
+    if (isNaN(idx) || idx < 0 || idx >= currentDisplayKeys.length) return;
+    const key = currentDisplayKeys[idx];
+
+    if (btn.dataset.action === 'edit') {
+      openEditModal(key);
+    } else if (btn.dataset.action === 'delete') {
+      deleteRecord(key);
+    }
+  });
+
   // Modal Sửa
   document.getElementById('btnCancelEdit').addEventListener('click', closeEditModal);
   document.getElementById('btnSaveEdit').addEventListener('click', saveEditModal);
+  editQtyInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveEditModal();
+    }
+  });
   editModal.addEventListener('click', (e) => {
     if (e.target === editModal) closeEditModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !editModal.classList.contains('d-none')) {
+      closeEditModal();
+    }
   });
 
   // Bật / Tắt bảng Debug

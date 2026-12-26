@@ -260,18 +260,23 @@
     </div>
   </div>
 
-  <!-- MODAL CHỈNH SỬA SỐ LƯỢNG THỦ CÔNG -->
+  <!-- MODAL CHỈNH SỬA MÃ & SỐ LƯỢNG THỦ CÔNG -->
   <div class="modal-overlay d-none" id="editModal">
     <div class="modal-card">
-      <h3>Chỉnh sửa số lượng</h3>
-      <p class="modal-subtitle" id="editItemCode"></p>
+      <h3>Chỉnh sửa thông tin</h3>
       <div class="modal-body">
-        <label for="editQtyInput">Số lượng mới:</label>
-        <input type="number" id="editQtyInput" min="1" step="1">
+        <div class="form-group">
+          <label for="editCodeInput">Mã sản phẩm / Tên sản phẩm:</label>
+          <textarea id="editCodeInput" rows="2" placeholder="Nhập mã hoặc tên sản phẩm..."></textarea>
+        </div>
+        <div class="form-group">
+          <label for="editQtyInput">Số lượng tem:</label>
+          <input type="number" id="editQtyInput" min="1" step="1">
+        </div>
       </div>
       <div class="modal-actions">
-        <button id="btnCancelEdit" class="btn btn-outline">Hủy</button>
-        <button id="btnSaveEdit" class="btn btn-primary">Lưu thay đổi</button>
+        <button type="button" id="btnCancelEdit" class="btn btn-outline">Hủy</button>
+        <button type="button" id="btnSaveEdit" class="btn btn-primary">Lưu thay đổi</button>
       </div>
     </div>
   </div>
